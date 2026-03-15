@@ -1,0 +1,12 @@
+{
+  "name": "bricklink-order-picklists",
+  "version": "1.0.0",
+  "description": "Auto-generate mobile-friendly pick lists for BrickLink orders",
+  "scripts": {
+    "picklist": "node scripts/reports/order-picklist.js",
+    "index": "node scripts/reports/generate-picklist-index.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.0.0"
+  }
+}

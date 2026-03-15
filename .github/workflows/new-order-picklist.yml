@@ -1,0 +1,150 @@
+name: Auto-Generate Order Picklists
+
+on:
+  schedule:
+    # Every 15 minutes
+    - cron: '*/15 * * * *'
+  workflow_dispatch: # Manual trigger from GitHub Actions UI
+
+permissions:
+  contents: write
+
+jobs:
+  generate-picklists:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install dotenv
+
+      - name: Check for new paid orders and generate picklists
+        id: generate
+        env:
+          CONSUMER_KEY: ${{ secrets.BRICKLINK_CONSUMER_KEY }}
+          CONSUMER_SECRET: ${{ secrets.BRICKLINK_CONSUMER_SECRET }}
+          ACCESS_TOKEN: ${{ secrets.BRICKLINK_ACCESS_TOKEN }}
+          TOKEN_SECRET: ${{ secrets.BRICKLINK_TOKEN_SECRET }}
+          STORE_NAME: ${{ secrets.BRICKLINK_STORE_NAME }}
+        run: |
+          # Fetch all paid orders and generate picklists for any that don't have one yet
+          node -e "
+          const { execSync } = require('child_process');
+          const fs = require('fs');
+          const crypto = require('crypto');
+          const https = require('https');
+          const querystring = require('querystring');
+
+          require('dotenv').config();
+          function cleanEnv(val) { return (val || '').replace(/^['\";]+|['\";]+$/g, '').trim(); }
+          const CK = cleanEnv(process.env.CONSUMER_KEY);
+          const CS = cleanEnv(process.env.CONSUMER_SECRET);
+          const AT = cleanEnv(process.env.ACCESS_TOKEN);
+          const TS = cleanEnv(process.env.TOKEN_SECRET);
+
+          function percentEncode(s) { return encodeURIComponent(s).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase()); }
+          function makeRequest(endpoint, params = {}) {
+            return new Promise((resolve, reject) => {
+              const base = 'https://api.bricklink.com/api/store/v1';
+              const url = new URL(base + endpoint);
+              const oauth = {
+                oauth_consumer_key: CK, oauth_token: AT,
+                oauth_signature_method: 'HMAC-SHA1',
+                oauth_timestamp: Math.floor(Date.now()/1000).toString(),
+                oauth_nonce: crypto.randomBytes(16).toString('hex'),
+                oauth_version: '1.0'
+              };
+              const all = { ...oauth, ...params };
+              const paramStr = Object.keys(all).sort().map(k => percentEncode(k)+'='+percentEncode(all[k])).join('&');
+              const sigBase = 'GET&'+percentEncode(url.protocol+'//'+url.host+url.pathname)+'&'+percentEncode(paramStr);
+              oauth.oauth_signature = crypto.createHmac('sha1', percentEncode(CS)+'&'+percentEncode(TS)).update(sigBase).digest('base64');
+              const auth = 'OAuth ' + Object.keys(oauth).sort().map(k => percentEncode(k)+'=\"'+percentEncode(oauth[k])+'\"').join(', ');
+              const req = https.request({
+                hostname: url.hostname,
+                path: url.pathname + (Object.keys(params).length ? '?'+querystring.stringify(params) : ''),
+                headers: { Authorization: auth, Accept: 'application/json' }
+              }, res => {
+                let d = ''; res.on('data', c => d += c);
+                res.on('end', () => { try { resolve(JSON.parse(d)); } catch(e) { reject(e); } });
+              });
+              req.on('error', reject); req.end();
+            });
+          }
+
+          async function main() {
+            console.log('Fetching all orders...');
+            const resp = await makeRequest('/orders', { direction: 'in' });
+            const paid = (resp.data || []).filter(o => o.seller_name === process.env.STORE_NAME && o.status === 'PAID');
+            console.log('Found ' + paid.length + ' paid orders');
+
+            const newOrders = [];
+            for (const order of paid) {
+              const file = 'reports/picklist_order_' + order.order_id + '.html';
+              if (fs.existsSync(file)) {
+                console.log('  #' + order.order_id + ' — picklist exists, skipping');
+                continue;
+              }
+              console.log('  #' + order.order_id + ' — generating picklist...');
+              execSync('node scripts/reports/order-picklist.js ' + order.order_id, { stdio: 'inherit' });
+              newOrders.push({
+                id: order.order_id,
+                buyer: order.buyer_name,
+                lots: order.unique_count,
+                pieces: order.total_count,
+                subtotal: order.disp_cost?.subtotal || order.cost?.subtotal || '0'
+              });
+              await new Promise(r => setTimeout(r, 500));
+            }
+
+            // Write new order info for email step
+            fs.writeFileSync('new_orders.json', JSON.stringify(newOrders));
+            console.log('Generated ' + newOrders.length + ' new picklist(s)');
+            if (newOrders.length === 0) process.exit(78);
+          }
+          main().catch(e => { console.error(e); process.exit(1); });
+          "
+
+      - name: Regenerate index page
+        if: success()
+        run: node scripts/reports/generate-picklist-index.js
+
+      - name: Commit and push
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add reports/picklist_order_*.html reports/index.html
+          git diff --cached --quiet && echo "No new picklists to commit" && exit 0
+          ORDERS=$(git diff --cached --name-only | grep picklist_order | sed 's/.*_order_//;s/\.html//' | tr '\n' ', ' | sed 's/,$//')
+          git commit -m "Auto-generate picklists for paid orders: ${ORDERS}"
+          git push
+
+      - name: Send email notification
+        if: success()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: New BrickLink Order Pick List Ready!
+          to: ${{ secrets.NOTIFICATION_EMAIL }}
+          from: ${{ secrets.REPORT_EMAIL_FROM }}
+          html_body: |
+            <div style="font-family: 'Segoe UI', sans-serif; max-width: 500px;">
+              <div style="background: linear-gradient(135deg, #c91a09, #8b0000); color: white; padding: 16px; border-radius: 8px 8px 0 0; text-align: center;">
+                <h2 style="margin: 0;">New Pick List Ready! 🧱</h2>
+              </div>
+              <div style="background: #f9f9f9; padding: 16px; border: 1px solid #ddd; border-top: none; border-radius: 0 0 8px 8px;">
+                <p>New paid order(s) have pick lists ready for you:</p>
+                <p><a href="${{ secrets.PICKLIST_SITE_URL }}" style="display: inline-block; background: #0055bf; color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 16px;">Open Pick Lists →</a></p>
+                <p style="color: #666; font-size: 13px; margin-top: 16px;">Pick lists auto-generated by GitHub Actions for your BrickLink store.</p>
+              </div>
+            </div>
