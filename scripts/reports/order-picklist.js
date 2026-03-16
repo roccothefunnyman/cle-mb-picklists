@@ -533,9 +533,18 @@ body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background
 .all-done-banner { display: none; background: linear-gradient(135deg, var(--lego-green) 0%, #34c759 100%); color: white; text-align: center; padding: 1.5rem; font-size: 1.4rem; font-weight: 900; }
 .all-done-banner.visible { display: block; }
 
+/* ── Sync indicator ── */
+.sync-indicator { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.sync-dot { width: 10px; height: 10px; border-radius: 50%; transition: background 0.3s; }
+.sync-green { background: #2ecc71; box-shadow: 0 0 4px rgba(46,204,113,0.5); }
+.sync-yellow { background: #f5cd2f; animation: sync-pulse 1s infinite; }
+.sync-gray { background: #666; }
+.sync-red { background: #c91a09; }
+@keyframes sync-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+
 @media print {
     body { background: white; }
-    .controls, .card-check, .reset-btn, .drawer-check-all, .legend { display: none; }
+    .controls, .card-check, .reset-btn, .drawer-check-all, .legend, .sync-indicator { display: none; }
     .top-bar { position: static; background: var(--lego-red); }
     .drawer-section { break-inside: avoid; border: 1px solid #ccc; margin: 0.3rem; }
     .pick-card { break-inside: avoid; border: 1px solid #ccc; }
@@ -564,6 +573,10 @@ body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background
         <div class="progress-mini">
             <div class="progress-mini-bar"><div class="progress-mini-fill" id="progressBar" style="width:0%"></div></div>
             <span class="progress-mini-text" id="progressText">0%</span>
+        </div>
+        <div class="stat-div"></div>
+        <div class="sync-indicator" id="syncIndicator" title="Sync: connecting...">
+            <div class="sync-dot sync-gray" id="syncDot"></div>
         </div>
     </div>
 </div>
@@ -1376,6 +1389,237 @@ document.getElementById('resetBtn').addEventListener('click', function() {
 loadState();
 applyNotesToCards();
 updateProgress();
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CROSS-DEVICE SYNC MODULE (optional — requires Cloudflare Workers KV)
+// Pushes state changes to Cloudflare Workers KV via Pages Functions API.
+// Polls every 5s for remote changes. Gracefully degrades to localStorage-only.
+// ═══════════════════════════════════════════════════════════════════════════
+(function() {
+    const SYNC_API = '/api/sync';
+    const ORDER_ID = '${orderNumber}';
+    const POLL_INTERVAL = 5000;      // 5 seconds
+    const DEBOUNCE_STATE = 800;      // 800ms for checkbox/stepper changes
+    const DEBOUNCE_NOTES = 2000;     // 2s for note typing
+
+    const syncDot = document.getElementById('syncDot');
+    const syncIndicator = document.getElementById('syncIndicator');
+
+    // Local timestamp tracking: { cardIndex: ts }
+    let localTimestamps = {};
+    let dirtyCards = {};          // cards changed locally, waiting to push
+    let debounceTimer = null;
+    let syncAvailable = null;     // null = unknown, true = connected, false = last attempt failed
+    let failCount = 0;            // consecutive failures — used for backoff
+    let lastPulledTs = 0;         // last known remote lastUpdated
+    let isPushing = false;
+    let isPulling = false;
+
+    function setSyncStatus(status, title) {
+        syncDot.className = 'sync-dot sync-' + status;
+        syncIndicator.title = 'Sync: ' + title;
+    }
+
+    // ── Mark a card as dirty (changed locally) ──
+    function markDirty(cardIndex, delayMs) {
+        const ts = Date.now();
+        localTimestamps[cardIndex] = ts;
+        dirtyCards[cardIndex] = ts;
+
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(pushDirty, delayMs || DEBOUNCE_STATE);
+    }
+
+    // ── Push dirty cards to cloud ──
+    async function pushDirty() {
+        if (isPushing || Object.keys(dirtyCards).length === 0) return;
+
+        isPushing = true;
+        setSyncStatus('yellow', 'syncing...');
+
+        const cards = {};
+        const notes = getNotes();
+        const allCards = document.querySelectorAll('.pick-card');
+
+        for (const [idx, ts] of Object.entries(dirtyCards)) {
+            const card = allCards[parseInt(idx)];
+            if (!card) continue;
+            const cb = card.querySelector('.pick-check');
+            cards[idx] = {
+                checked: cb.checked,
+                found: parseInt(card.dataset.found || '0'),
+                note: notes[idx] || '',
+                ts: ts
+            };
+        }
+
+        try {
+            const resp = await fetch(SYNC_API, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ orderId: ORDER_ID, cards: cards })
+            });
+            if (resp.ok) {
+                const result = await resp.json();
+                lastPulledTs = result.lastUpdated || lastPulledTs;
+                dirtyCards = {};  // clear dirty set on success
+                syncAvailable = true;
+                failCount = 0;
+                setSyncStatus('green', 'synced');
+            } else {
+                throw new Error('HTTP ' + resp.status);
+            }
+        } catch (e) {
+            failCount++;
+            syncAvailable = false;
+            setSyncStatus('gray', 'offline — retrying...');
+        }
+        isPushing = false;
+    }
+
+    // ── Pull remote state and merge ──
+    async function pullRemote() {
+        if (isPulling) return;
+        // Backoff: after failures, only retry every 6th poll (~30s)
+        if (syncAvailable === false && failCount > 0) {
+            if (failCount > 1 && Math.random() > 1 / Math.min(failCount, 6)) return;
+        }
+        isPulling = true;
+
+        try {
+            const resp = await fetch(SYNC_API + '?order=' + ORDER_ID);
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+
+            const data = await resp.json();
+            syncAvailable = true;
+            failCount = 0;
+
+            if (!data.cards || data.lastUpdated <= lastPulledTs) {
+                // Nothing new
+                if (Object.keys(dirtyCards).length === 0) setSyncStatus('green', 'synced');
+                isPulling = false;
+                return;
+            }
+
+            lastPulledTs = data.lastUpdated;
+            const allCards = document.querySelectorAll('.pick-card');
+            const notes = getNotes();
+            let stateChanged = false;
+            let notesChanged = false;
+
+            for (const [idx, remote] of Object.entries(data.cards)) {
+                // Skip cards that have local unsaved changes (dirty)
+                if (dirtyCards[idx]) continue;
+
+                const localTs = localTimestamps[idx] || 0;
+                if (remote.ts <= localTs) continue;  // local is newer
+
+                // Apply remote state
+                const card = allCards[parseInt(idx)];
+                if (!card) continue;
+
+                const cb = card.querySelector('.pick-check');
+                const need = parseInt(card.dataset.need);
+
+                // Update found count
+                const newFound = Math.max(0, Math.min(need, remote.found || 0));
+                card.dataset.found = newFound;
+                updateFoundDisplay(card);
+
+                // Update checked state
+                if (remote.checked) {
+                    cb.checked = true;
+                    card.classList.add('picked');
+                } else {
+                    cb.checked = false;
+                    card.classList.remove('picked');
+                }
+
+                // Update note
+                if (remote.note !== undefined) {
+                    if (remote.note) notes[idx] = remote.note;
+                    else delete notes[idx];
+                    notesChanged = true;
+                }
+
+                localTimestamps[idx] = remote.ts;
+                stateChanged = true;
+            }
+
+            if (stateChanged) {
+                saveState();    // persist merged state to localStorage
+                updateProgress();
+            }
+            if (notesChanged) {
+                saveNotes(notes);
+                applyNotesToCards();
+            }
+            if (Object.keys(dirtyCards).length === 0) setSyncStatus('green', 'synced');
+
+        } catch (e) {
+            failCount++;
+            syncAvailable = false;
+            setSyncStatus('gray', 'offline — retrying...');
+        }
+        isPulling = false;
+    }
+
+    // ── Hook into existing saveState to track dirty cards ──
+    const _origSaveState = saveState;
+    saveState = function() {
+        _origSaveState();  // persist to localStorage as before
+    };
+
+    // ── Hook into setFound to mark dirty ──
+    const _origSetFound = setFound;
+    setFound = function(card, val) {
+        _origSetFound(card, val);
+        const idx = [...document.querySelectorAll('.pick-card')].indexOf(card);
+        if (idx >= 0) markDirty(idx, DEBOUNCE_STATE);
+    };
+
+    // ── Hook into saveNotes to mark dirty ──
+    const _origSaveNotes = saveNotes;
+    saveNotes = function(notes) {
+        _origSaveNotes(notes);
+        // Mark all cards with notes as dirty
+        for (const idx of Object.keys(notes)) {
+            markDirty(idx, DEBOUNCE_NOTES);
+        }
+        // Also handle deleted notes by checking which card just had its note saved
+        if (currentNoteCardIndex !== null) {
+            markDirty(currentNoteCardIndex, DEBOUNCE_NOTES);
+        }
+    };
+
+    // ── Hook into reset to clear cloud state ──
+    const resetBtn = document.getElementById('resetBtn');
+    resetBtn.addEventListener('click', function() {
+        // After reset clears localStorage, also clear cloud state
+        setTimeout(function() {
+            const stateGone = !localStorage.getItem(STORAGE_KEY);
+            if (stateGone && syncAvailable) {
+                localTimestamps = {};
+                dirtyCards = {};
+                lastPulledTs = 0;
+                fetch(SYNC_API + '?order=' + ORDER_ID, { method: 'DELETE' }).catch(function() {});
+            }
+        }, 100);
+    });
+
+    // ── Sync status click — show info ──
+    syncIndicator.addEventListener('click', function() {
+        const status = syncAvailable === true ? 'Connected — syncing across devices'
+            : syncAvailable === false ? 'Offline — using localStorage only (sync API not available)'
+            : 'Connecting...';
+        alert('Sync Status: ' + status);
+    });
+
+    // ── Initialize: first pull, then start polling ──
+    pullRemote().then(function() {
+        setInterval(pullRemote, POLL_INTERVAL);
+    });
+})();
 </script>
 </body>
 </html>`;

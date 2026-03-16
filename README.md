@@ -232,6 +232,73 @@ The report is styled with LEGO colors (red/yellow/blue/green), includes part ima
 
 ---
 
+## 🔄 Cross-Device Sync (Optional)
+
+> **This feature is entirely optional.** Without it, picklists work perfectly using localStorage (per-device, per-browser). Enable sync only if you want picking progress to appear across multiple devices (e.g., stockroom tablet + office laptop).
+
+### How It Works
+
+```
+┌──────────────┐                    ┌──────────────┐
+│   Tablet     │ ──── push ────▶    │  Cloudflare  │
+│  (picking)   │ ◀─── poll ────    │  Workers KV  │
+└──────────────┘                    └──────┬───────┘
+                                          │
+┌──────────────┐                          │
+│   Laptop     │ ◀──── poll ──────────────┘
+│  (watching)  │ ───── push ──────────────▶
+└──────────────┘
+```
+
+| What Syncs | How | Conflict Resolution |
+|-----------|-----|-------------------|
+| Checkboxes | Debounced push (800ms) | Per-card timestamp — latest wins |
+| Found counts (+/-) | Debounced push (800ms) | Per-card timestamp — latest wins |
+| Notes | Debounced push (2s) | Per-card timestamp — latest wins |
+| Reset | Immediate DELETE | Clears all devices |
+
+### Sync Status Indicator
+
+A small dot appears in the top bar next to the progress indicator:
+
+| Dot | Meaning |
+|-----|---------|
+| 🟢 Green | Connected and synced |
+| 🟡 Yellow (pulsing) | Syncing in progress |
+| ⚫ Gray | Offline — localStorage only (retries automatically) |
+
+### Setup (One-Time)
+
+**1. Create a KV namespace** in Cloudflare dashboard:
+   - Go to **Storage & databases** → **KV** → **Create instance**
+   - Name it `PICKLIST_SYNC`
+
+**2. Bind KV to your Pages project:**
+   - Go to **Workers & Pages** → your project → **Settings** → **Bindings**
+   - Click **Add** → **KV namespace**
+   - Variable name: `PICKLIST_KV`
+   - KV namespace: select `PICKLIST_SYNC`
+
+**3. Redeploy** your Pages project (push a commit or retry the latest deployment)
+
+That's it! The `_worker.js` file in the `reports/` directory handles the API automatically. The sync client in each picklist will detect the API and the gray dot will turn green.
+
+### Without Sync
+
+If you skip the KV setup, everything still works — the sync dot stays gray and picklists use localStorage as they always have. No errors, no broken functionality. Sync is purely additive.
+
+### Cost
+
+Cloudflare Workers KV free tier is more than enough:
+
+| Resource | Free Tier | Typical Usage |
+|----------|-----------|---------------|
+| KV reads | 100,000/day | ~17,000/day (1 poll/5s per device) |
+| KV writes | 1,000/day | ~100-200/day |
+| Storage | 1 GB | < 1 MB (tiny JSON blobs) |
+
+---
+
 ## 📁 Repository Structure
 
 ```
@@ -240,6 +307,7 @@ cle-mb-picklists/
 │   ├── order-picklist.js              # Main picklist generator
 │   └── generate-picklist-index.js     # Landing page generator
 ├── reports/
+│   ├── _worker.js                     # Cloudflare Worker (sync API + static asset serving)
 │   ├── index.html                     # Landing page (auto-generated)
 │   ├── picklist_order_*.html          # Individual order picklists
 │   └── picklist_order_SAMPLE.html     # Demo with fake data
@@ -259,6 +327,7 @@ cle-mb-picklists/
 | **Runtime** | Node.js 22 |
 | **API** | BrickLink REST API (OAuth 1.0a) |
 | **Hosting** | Cloudflare Pages (free, auto-deploys from GitHub) |
+| **Sync (optional)** | Cloudflare Workers KV (free tier) |
 | **Automation** | GitHub Actions v5 (Node.js 24 compatible) |
 | **Dependencies** | `dotenv` (that's it!) |
 
