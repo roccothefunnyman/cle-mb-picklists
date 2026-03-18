@@ -1,10 +1,7 @@
 name: Auto-Generate Order Picklists
 
 on:
-  schedule:
-    # Every 15 minutes
-    - cron: '*/15 * * * *'
-  workflow_dispatch: # Manual trigger from GitHub Actions UI
+  workflow_dispatch: # Manual trigger only — this is a template repo, not a live store
 
 permissions:
   contents: write
